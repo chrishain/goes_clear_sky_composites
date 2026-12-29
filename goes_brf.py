@@ -1,6 +1,8 @@
 """8-day composites of GOES ABI surface reflectance at local solar noon, written as COGs.
 
-Example (CONUS, GOES-16):
+With two satellites, each pixel comes from the one with the smaller view angle.
+
+Example (CONUS, GOES-16 East and GOES-18 West):
     python goes_brf.py --bbox -125 24 -66 50 --date 2024-07-04
 """
 from __future__ import annotations
@@ -328,6 +330,117 @@ def write_cog(path, grid, layers, tags, average):
     print("wrote", path, flush=True)
 
 
+# ---------- two satellites ----------
+LAYERS = [f"BRF{b} {n}" for b, n in BANDS.items()] + [
+    "solar_zenith", "view_zenith", "relative_azimuth", "minutes_from_noon", "satellite"]
+VIEW = LAYERS.index("view_zenith")
+
+
+class Satellite:
+    """One satellite's scans, where the output grid falls on its image, and its results."""
+
+    def __init__(self, name, nav, grid):
+        transform, width, height = grid
+        lon = transform.c + transform.a * (np.arange(width) + 0.5)
+        lat = transform.f + transform.e * (np.arange(height) + 0.5)
+        self.name, self.nav = name, nav
+        self.row, self.col = lonlat_to_rowcol(nav, *np.meshgrid(lon, lat))
+        self.seen = self.row >= 0
+        self.scans, self.brf, self.offset, self.index = {}, {}, {}, None
+        if self.seen.any():
+            r, c = self.row[self.seen], self.col[self.seen]
+            self.window = (int(r.min()), int(r.max()) + 1, int(c.min()), int(c.max()) + 1)
+            columns = self.seen.any(0)
+            self.lon_range = float(lon[columns].min()), float(lon[columns].max())
+            self.lon, self.lat = rowcol_to_lonlat(
+                nav, *np.mgrid[self.window[0]:self.window[1], self.window[2]:self.window[3]])
+            self.view_az, self.view_zen = view_angles(nav, self.lon, self.lat)
+
+    def remap(self, data):
+        """Look up native-grid values (row, col) for every output pixel."""
+        out = np.full(self.seen.shape, np.nan, "float32")
+        out[self.seen] = data[self.row[self.seen] - self.window[0],
+                              self.col[self.seen] - self.window[2]]
+        return out
+
+    def native_layers(self, day):
+        """LAYERS for one day on the native grid, NaN where there is no clear observation."""
+        offset = self.offset[day]
+        sun_az, sun_zen = solar_layers(day, offset, noon_minutes(self.lon, day), self.lat)
+        diff = np.abs(sun_az - self.view_az) % 360
+        rel_az = np.minimum(diff, 360 - diff)  # 0 = sun behind the satellite
+        number = np.full(offset.shape, int(self.name[4:]))
+        out = np.stack([*(self.brf[day] / 1e4), sun_zen, self.view_zen, rel_az, offset, number])
+        out = out.astype("float32")
+        out[:, np.isnan(offset)] = np.nan
+        return out
+
+    def daily(self, day):
+        return np.stack([self.remap(x) for x in self.native_layers(day)])
+
+    def composite(self):
+        """LAYERS of the medoid day, then day of year and number of clear days."""
+        days = list(self.brf)
+        index = composite([self.brf[d] for d in days])
+        out = np.full((len(LAYERS) + 2, *index.shape), np.nan, "float32")
+        for i, day in enumerate(days):
+            pick = index == i
+            out[:len(LAYERS), pick] = self.native_layers(day)[:, pick]
+            out[-2, pick] = day.timetuple().tm_yday
+        count = sum((~np.isnan(self.offset[d])).astype("float32") for d in days)
+        out[-1] = np.where(index >= 0, count, np.nan)
+        return np.stack([self.remap(x) for x in out])
+
+
+def merge(parts):
+    """Per pixel, all layers from the satellite with the smallest view angle that has a value.
+
+    Values are never averaged, so each pixel keeps one satellite's spectrum and angles.
+    """
+    out = parts[0].copy()
+    for part in parts[1:]:
+        better = ~np.isnan(part[VIEW]) & ~(out[VIEW] <= part[VIEW])
+        out[:, better] = part[:, better]
+    return out
+
+
+def prepare(name, days, a, grid):
+    """Find and download one satellite's scans. Returns None if it cannot contribute."""
+    use_aod = a.max_aod >= 0
+    pairs, sizes = {}, {}
+    for day in days:
+        pairs[day], found = find_scans(name, day, a.bbox, a.window, a.step, use_aod)
+        sizes.update({k: found[k] for pair in pairs[day] for k in pair if k})
+    first = next((p[0][0] for p in pairs.values() if p), None)
+    if first is None:
+        print(f"{name}: no scans found")
+        return None
+    print(f"{name}: reading its grid from one scan; ", end="")
+    fetch(name, {first: sizes[first]}, a.cache)
+    sat = Satellite(name, read_nav(a.cache / Path(first).name), grid)
+    if not sat.seen.any():
+        print(f"{name}: the box is outside its CONUS sector")
+        return None
+
+    # a satellite that sees only part of the box needs only that part's noon scans
+    west, east = sat.lon_range
+    for day in days:
+        midnight = dt.datetime(day.year, day.month, day.day)
+        lo = midnight + dt.timedelta(minutes=noon_minutes(east, day) - a.window - 5)
+        hi = midnight + dt.timedelta(minutes=noon_minutes(west, day) + a.window)
+        pairs[day] = [p for p in pairs[day] if lo <= scan_start(p[0]) <= hi]
+        if pairs[day]:
+            sat.scans[day] = [tuple(k and a.cache / Path(k).name for k in p) for p in pairs[day]]
+    print(f"{name}: sees {sat.seen.mean():.1%} of the box; scans per day "
+          f"{[len(p) for p in pairs.values()]}; ", end="")
+    fetch(name, {k: sizes[k] for ps in pairs.values() for p in ps for k in p if k}, a.cache)
+    for ps in sat.scans.values():
+        for path, _ in ps:
+            if read_nav(path) != sat.nav:
+                raise SystemExit(f"{path.name} is on a different fixed grid")
+    return sat if sat.scans else None
+
+
 # ---------- command line ----------
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__,
@@ -335,7 +448,8 @@ def build_parser():
     p.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
     p.add_argument("--date", type=dt.date.fromisoformat, required=True, help="YYYY-MM-DD")
     p.add_argument("--res", type=float, default=0.02, help="output pixel size, degrees")
-    p.add_argument("--satellite", choices=SATELLITES, default="goes16")
+    p.add_argument("--satellites", nargs="+", choices=SATELLITES, default=["goes16", "goes18"],
+                   help="one or more; pixels come from the one with the smallest view angle")
     p.add_argument("--window", type=float, default=60, help="most minutes from solar noon")
     p.add_argument("--step", type=int, default=15, help="minutes between scans; 5 uses them all")
     p.add_argument("--max-aod", type=float, default=0.5,
@@ -352,106 +466,65 @@ def main(argv=None):
     a = build_parser().parse_args(argv)
     clock = time.perf_counter()
     grid = make_grid(a.bbox, a.res)
-    transform, width, height = grid
     start, end = period_for(a.date)
     days = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
-    use_aod = a.max_aod >= 0
-    print(f"{a.satellite}: 8-day period {start} to {end}; grid {width} x {height} at {a.res} deg")
+    print(f"8-day period {start} to {end}; grid {grid[1]} x {grid[2]} at {a.res} deg")
 
-    scans, sizes = {}, {}
-    for day in days:
-        pairs, found = find_scans(a.satellite, day, a.bbox, a.window, a.step, use_aod)
-        print(f"  {day}: {len(pairs)} scans")
-        if pairs:
-            scans[day] = [tuple(k and a.cache / Path(k).name for k in pair) for pair in pairs]
-            sizes.update({k: found[k] for pair in pairs for k in pair if k})
-    if not scans:
-        raise SystemExit("No scans found for that satellite, box and period")
-    fetch(a.satellite, sizes, a.cache)
+    sats = [prepare(name, days, a, grid) for name in dict.fromkeys(a.satellites)]
+    sats = [s for s in sats if s is not None]
+    if not sats:
+        raise SystemExit("No usable scans for those satellites, box and period")
+    unseen = 1 - np.any([s.seen for s in sats], axis=0).mean()
+    if unseen:
+        print(f"WARNING: {unseen:.1%} of the box is outside the CONUS sectors used")
     print(f"search and download {time.perf_counter() - clock:.0f} s", flush=True)
     clock = time.perf_counter()
 
-    # Where each output pixel sits on the fixed grid. All selection happens on that grid,
-    # and values are looked up once at the end, so nothing is averaged or interpolated.
-    nav = read_nav(next(iter(scans.values()))[0][0])
-    lon = transform.c + transform.a * (np.arange(width) + 0.5)
-    lat = transform.f + transform.e * (np.arange(height) + 0.5)
-    row, col = lonlat_to_rowcol(nav, *np.meshgrid(lon, lat))
-    seen = row >= 0
-    if not seen.any():
-        raise SystemExit(f"The box is outside the {a.satellite} CONUS sector")
-    if not seen.all():
-        print(f"WARNING: {1 - seen.mean():.1%} of the box is outside the CONUS sector")
-    for path in {p for pairs in scans.values() for p, _ in pairs}:
-        if read_nav(path) != nav:
-            raise SystemExit(f"{path.name} is on a different fixed grid")
-    window = (int(row[seen].min()), int(row[seen].max()) + 1,
-              int(col[seen].min()), int(col[seen].max()) + 1)
-
-    def remap(data):
-        out = np.full((height, width), np.nan, "float32")
-        out[seen] = data[row[seen] - window[0], col[seen] - window[2]]
-        return out
-
-    used = list(scans)
-    jobs = [(d, scans[d], nav, window, a.window, a.max_aod) for d in used]
+    # All selection happens on each satellite's own grid, and values are looked up once at
+    # the end, so nothing is averaged or interpolated.
+    owners = [(s, d) for s in sats for d in s.scans]
+    jobs = [(d, s.scans[d], s.nav, s.window, a.window, a.max_aod) for s, d in owners]
     if a.workers > 1 and len(jobs) > 1:
         with ProcessPoolExecutor(min(a.workers, len(jobs))) as pool:
             results = list(pool.map(_daily_job, jobs))
     else:
         results = [_daily_job(j) for j in jobs]
-    brf, offsets = [r[0] for r in results], [r[1] for r in results]
+    for (s, d), (brf, offset) in zip(owners, results):
+        s.brf[d], s.offset[d] = brf, offset
     print(f"daily noon selection {time.perf_counter() - clock:.0f} s", flush=True)
     clock = time.perf_counter()
 
-    native_lon, native_lat = rowcol_to_lonlat(nav, *np.mgrid[window[0]:window[1], window[2]:window[3]])
-    view_az, view_zen = view_angles(nav, native_lon, native_lat)
-
-    def angles(day, offset):
-        sun_az, sun_zen = solar_layers(day, offset, noon_minutes(native_lon, day), native_lat)
-        diff = np.abs(sun_az - view_az) % 360
-        return sun_zen, np.minimum(diff, 360 - diff)  # 0 = sun behind the satellite
-
-    def reflectance(counts):
-        return np.where(counts == FILL, np.nan, counts / 1e4)
-
     a.out.mkdir(parents=True, exist_ok=True)
-    stem = f"{a.satellite}_brf_{start:%Y%m%d}{'_' + a.tag if a.tag else ''}"
-    tags = dict(PERIOD_START=str(start), PERIOD_END=str(end), SATELLITE=a.satellite,
-                WINDOW_MINUTES=a.window, STEP_MINUTES=a.step, MAX_AOD=a.max_aod if use_aod else "none",
-                DAYS=",".join(map(str, used)))
-    names = [f"BRF{b} {n}" for b, n in BANDS.items()]
+    names = "-".join(s.name for s in sats)
+    stem = f"{names}_brf_{start:%Y%m%d}{'_' + a.tag if a.tag else ''}"
+    used = [d for d in days if any(d in s.scans for s in sats)]
+    tags = dict(PERIOD_START=str(start), PERIOD_END=str(end), SATELLITES=names,
+                WINDOW_MINUTES=a.window, STEP_MINUTES=a.step,
+                MAX_AOD=a.max_aod if a.max_aod >= 0 else "none", DAYS=",".join(map(str, used)))
+    if not a.no_daily:
+        for day in used:
+            have = [s for s in sats if day in s.scans]
+            files = {f"SOURCE_FILES_{s.name.upper()}": ",".join(p.name for p, _ in s.scans[day])
+                     for s in have}
+            write_cog(a.out / f"{stem}_daily_{day:%Y%m%d}.tif", grid,
+                      list(zip(LAYERS, merge([s.daily(day) for s in have]))),
+                      {**tags, "DAY": str(day), **files}, average=False)
 
-    index = composite(brf)
-    best = np.full((len(BANDS), *index.shape), np.nan, "float32")
-    aux = {k: np.full(index.shape, np.nan, "float32")
-           for k in ("solar_zenith", "relative_azimuth", "minutes_from_noon", "day_of_year")}
-    for i, day in enumerate(used):
-        sun_zen, rel_az = angles(day, offsets[i])
-        pick = index == i
-        best[:, pick] = reflectance(brf[i][:, pick])
-        for k, v in zip(aux, (sun_zen, rel_az, offsets[i], np.full(pick.shape, day.timetuple().tm_yday))):
-            aux[k][pick] = v[pick]
-        if not a.no_daily:
-            got = ~np.isnan(offsets[i])
-            layers = [(n, remap(reflectance(b))) for n, b in zip(names, brf[i])]
-            layers += [(k, remap(np.where(got, v, np.nan))) for k, v in
-                       (("solar_zenith", sun_zen), ("view_zenith", view_zen),
-                        ("relative_azimuth", rel_az), ("minutes_from_noon", offsets[i]))]
-            write_cog(a.out / f"{stem}_daily_{day:%Y%m%d}.tif", grid, layers,
-                      {**tags, "DAY": str(day), "SOURCE_FILES": ",".join(p.name for p, _ in scans[day])},
-                      average=False)
-    count = sum((~np.isnan(o)).astype("float32") for o in offsets)
-    aux["view_zenith"] = np.where(index >= 0, view_zen, np.nan)
-    aux["clear_days"] = count
+    # Each satellite is composited alone, so the medoid never compares different view angles
+    best = merge([s.composite() for s in sats])
+    n = len(BANDS)
     red, nir, swir = (best[list(BANDS).index(b)] for b in (2, 3, 5))
-    write_cog(a.out / f"{stem}_brf.tif", grid, [(n, remap(b)) for n, b in zip(names, best)], tags, True)
+    write_cog(a.out / f"{stem}_brf.tif", grid, list(zip(LAYERS[:n], best[:n])), tags, True)
     write_cog(a.out / f"{stem}_index.tif", grid,
-              [("NDVI (3-2)/(3+2)", remap((nir - red) / (nir + red))),
-               ("NDWI (3-5)/(3+5)", remap((nir - swir) / (nir + swir)))], tags, True)
-    write_cog(a.out / f"{stem}_aux.tif", grid, [(k, remap(v)) for k, v in aux.items()], tags, False)
+              [("NDVI (3-2)/(3+2)", (nir - red) / (nir + red)),
+               ("NDWI (3-5)/(3+5)", (nir - swir) / (nir + swir))], tags, True)
+    write_cog(a.out / f"{stem}_aux.tif", grid,
+              list(zip(LAYERS[n:] + ["day_of_year", "clear_days"], best[n:])), tags, False)
     print(f"composite and output {time.perf_counter() - clock:.0f} s")
-    print(f"pixels with a value: {(remap(index) >= 0).mean():.1%} of the box (water is never filled)")
+    filled = ~np.isnan(best[VIEW])
+    print(f"pixels with a value: {filled.mean():.1%} of the box (water is never filled); "
+          + ", ".join(f"{s.name} {(best[LAYERS.index('satellite')] == int(s.name[4:])).mean():.1%}"
+                      for s in sats))
 
 
 if __name__ == "__main__":

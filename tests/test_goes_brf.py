@@ -15,23 +15,25 @@ import goes_brf as gb
 DAY = dt.date(2024, 7, 4)
 NAV = dict(h=35786023.0, a=6378137.0, b=6356752.31414, lon0=-75.0, sat_lon=-75.2,
            x0=-0.101332, dx=5.6e-05, nx=2500, y0=0.128212, dy=-5.6e-05, ny=1500)
+# GOES-West, with a wider sector than the real one so that both satellites see the test patches
+WEST = {**NAV, "lon0": -137.0, "sat_lon": -137.0, "x0": -0.069972, "nx": 2800}
 
 
-def write_scan(folder, when, value, dqf=16, aod=0.1):
-    """A small scan (40 x 40, centred near 85W 33N) and its aerosol file."""
-    row, col = (int(v) for v in gb.lonlat_to_rowcol(NAV, np.array(-85.0), np.array(33.0)))
-    stamp = when.strftime("_s%Y%j%H%M%S0_e")
+def write_scan(folder, when, value, dqf=16, aod=0.1, lon=-85.0, nav=NAV):
+    """A small scan (40 x 40, centred at `lon` 33N) and its aerosol file."""
+    row, col = (int(v) for v in gb.lonlat_to_rowcol(nav, np.array(lon), np.array(33.0)))
+    stamp = f"_{nav['sat_lon']}" + when.strftime("_s%Y%j%H%M%S0_e")
     paths = folder / f"BRFC{stamp}.nc", folder / f"AODC{stamp}.nc"
     with h5py.File(paths[0], "w") as f:
         for k, first in (("x", col - 20), ("y", row - 20)):
             f[k] = np.arange(40, dtype="int16")
-            f[k].attrs["scale_factor"] = [NAV["d" + k]]
-            f[k].attrs["add_offset"] = [NAV[k + "0"] + NAV["d" + k] * first]
+            f[k].attrs["scale_factor"] = [nav["d" + k]]
+            f[k].attrs["add_offset"] = [nav[k + "0"] + nav["d" + k] * first]
         p = f.create_dataset("goes_imager_projection", data=0)
         for name, key in (("perspective_point_height", "h"), ("semi_major_axis", "a"),
                           ("semi_minor_axis", "b"), ("longitude_of_projection_origin", "lon0")):
-            p.attrs[name] = [NAV[key]]
-        f["nominal_satellite_subpoint_lon"] = NAV["sat_lon"]
+            p.attrs[name] = [nav[key]]
+        f["nominal_satellite_subpoint_lon"] = nav["sat_lon"]
         f["t"] = (when - dt.datetime(2000, 1, 1, 12)).total_seconds()
         f["DQF"] = np.broadcast_to(np.asarray(dqf, "uint8"), (40, 40))
         for b in gb.BANDS:
@@ -155,6 +157,53 @@ def test_pick_scans():
     assert minutes == [6, 16, 31, 46]
 
 
+def fake_archive(monkeypatch, scans):
+    """Serve {satellite: {day: scans}} from local files instead of the network."""
+    def find(sat, day, *_):
+        pairs = scans.get(sat, {}).get(day, [])
+        return list(pairs), {k: 1 for pair in pairs for k in pair}
+    monkeypatch.setattr(gb, "find_scans", find)
+    monkeypatch.setattr(gb, "fetch", lambda *_: None)
+
+
+def test_merge():
+    """Smaller view angle wins where both have a value; otherwise whichever has one."""
+    n = np.nan
+    def part(view, value):
+        p = np.full((len(gb.LAYERS), 1, 5), np.nan, "float32")
+        p[gb.VIEW, 0] = view
+        p[0, 0] = np.where(np.isnan(view), n, value)
+        return p
+    east, west = part([40, 60, 50, n, n], 1), part([60, 40, n, 65, n], 2)
+    for parts in ([east, west], [west, east]):
+        assert np.array_equal(gb.merge(parts)[0, 0], [1, 2, 1, 2, n], equal_nan=True)
+
+
+@pytest.mark.parametrize("lon,near,far", [(-101.0, 16, 18), (-112.0, 18, 16)])
+def test_two_satellites(tmp_path, monkeypatch, lon, near, far):
+    """The nearer satellite is used, and the other one fills in where it is cloudy."""
+    when = dt.datetime(2024, 7, 4) + dt.timedelta(minutes=float(gb.noon_minutes(lon, DAY)))
+    cloudy_north = np.full((40, 40), 16)
+    cloudy_north[:20] = 8
+    scans = {}
+    for number, nav in ((16, NAV), (18, WEST)):
+        files = write_scan(tmp_path, when, number * 100, lon=lon, nav=nav,
+                           dqf=cloudy_north if number == near else 16)
+        scans[f"goes{number}"] = {DAY: [tuple(p.name for p in files)]}
+    fake_archive(monkeypatch, scans)
+    out = tmp_path / "out"
+    gb.main(f"--bbox {lon - .2} 32.8 {lon + .2} 33.2 --date 2024-07-04 --workers 1 "
+            f"--cache {tmp_path.as_posix()} --out {out.as_posix()}".split())
+    for name in ("daily_20240704", "aux"):
+        with rasterio.open(out / f"goes16-goes18_brf_20240703_{name}.tif") as src:
+            d = dict(zip(src.descriptions, src.read()))
+        assert (d["satellite"][:8] == far).all() and (d["satellite"][-8:] == near).all()
+        assert d["view_zenith"][:8].min() > d["view_zenith"][-8:].max()
+    with rasterio.open(out / "goes16-goes18_brf_20240703_brf.tif") as src:
+        blue = src.read(1)
+    assert np.allclose(blue[:8], far / 100 + 1e-4) and np.allclose(blue[-8:], near / 100 + 1e-4)
+
+
 def test_end_to_end(tmp_path, monkeypatch):
     scans = {}
     for i in range(8):
@@ -163,11 +212,9 @@ def test_end_to_end(tmp_path, monkeypatch):
             minutes=float(gb.noon_minutes(-85.0, day)))
         if i != 3:  # a day with no scans
             scans[day] = [tuple(p.name for p in write_scan(tmp_path, when, 1000 + 10 * i))]
-    monkeypatch.setattr(gb, "find_scans", lambda sat, day, *_: (
-        scans.get(day, []), {k: 1 for pair in scans.get(day, []) for k in pair}))
-    monkeypatch.setattr(gb, "fetch", lambda *_: None)
+    fake_archive(monkeypatch, {"goes16": scans})
     out = tmp_path / "out"
-    gb.main(f"--bbox -85.2 32.8 -84.8 33.2 --date 2024-07-04 --workers 1 "
+    gb.main(f"--bbox -85.2 32.8 -84.8 33.2 --date 2024-07-04 --workers 1 --satellites goes16 "
             f"--cache {tmp_path.as_posix()} --out {out.as_posix()}".split())
     assert len(list(out.glob("*_daily_*.tif"))) == 7
     with rasterio.open(out / "goes16_brf_20240703_brf.tif") as src:

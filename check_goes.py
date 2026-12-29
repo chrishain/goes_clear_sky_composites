@@ -1,6 +1,6 @@
 """Check a GOES composite against its source scans and a VIIRS LAI map; draw maps.
 
-    python check_goes.py output/goes16_brf_20240703_brf.tif --lai ../viirs_lai/output/viirs_lai_..._lai.tif
+    python check_goes.py output/goes16-goes18_brf_20240703_brf.tif --lai ../viirs_lai/output/viirs_lai_..._lai.tif
 
 The LAI map must be on the same grid as the composite.
 """
@@ -28,52 +28,75 @@ def load(path):
         return data, src.tags(), src.transform, src.descriptions
 
 
-def check_day(args):
-    """Rebuild one day at sample points from the raw files, without using goes_brf.py."""
-    path, cache, r, c = args
-    data, tags, t, _ = load(path)
-    lon, lat = t.c + t.a * (c + .5), t.f + t.e * (r + .5)
-    day = dt.date.fromisoformat(tags["DAY"])
+def rebuild(files, satellite, cache, tags, day, lon, lat):
+    """One satellite's noon values at sample points, straight from the raw files.
+
+    Returns reflectance (band, point), view zenith, and whether the answer is unambiguous.
+    """
     n = 2 * np.pi * (day.timetuple().tm_yday - 81) / 364
     eot = 9.87 * np.sin(2 * n) - 7.53 * np.cos(n) - 1.5 * np.sin(n)  # a different, coarser formula
     noon = 720 - 4 * lon - eot
-    best = np.full(len(r), np.inf)
-    second = np.full(len(r), np.inf)
-    want = np.full((len(BANDS), len(r)), np.nan)
-    edge = None
-    for name in tags["SOURCE_FILES"].split(","):
+    limit = float(tags["WINDOW_MINUTES"])
+    best, second = np.full(len(lon), 1e6), np.full(len(lon), 2e6)
+    want = np.full((len(BANDS), len(lon)), np.nan)
+    inside = None
+    for name in files:
         with h5py.File(cache / name) as f:
-            if edge is None:
+            if inside is None:
                 p = f["goes_imager_projection"].attrs
-                h = float(p["perspective_point_height"][0])
-                crs = (f"+proj=geos +sweep=x +h={h} +lon_0={float(p['longitude_of_projection_origin'][0])} "
-                       f"+a={float(p['semi_major_axis'][0])} +b={float(p['semi_minor_axis'][0])} +units=m")
+                h, a, b, lon0 = (float(p[k][0]) for k in (
+                    "perspective_point_height", "semi_major_axis", "semi_minor_axis",
+                    "longitude_of_projection_origin"))
+                crs = f"+proj=geos +sweep=x +h={h} +lon_0={lon0} +a={a} +b={b} +units=m"
                 pos = [np.array(v) / h for v in warp_points("EPSG:4326", crs, lon, lat)]
                 fx, fy = [(v - f[k].attrs["add_offset"][0]) / f[k].attrs["scale_factor"][0]
                           for k, v in zip("xy", pos)]
+                rows, cols = f["DQF"].shape
+                inside = (np.isfinite(fx) & np.isfinite(fy) & (fx > -.5) & (fx < cols - .5)
+                          & (fy > -.5) & (fy < rows - .5))
+                fx, fy = np.where(inside, fx, 0), np.where(inside, fy, 0)
                 edge = (np.abs(fx % 1 - .5) < .02) | (np.abs(fy % 1 - .5) < .02)
                 col, row = np.rint(fx).astype(int), np.rint(fy).astype(int)
+                # view zenith from 3-D vectors on a sphere
+                la, dl = np.radians(lat), np.radians(lon - float(f["nominal_satellite_subpoint_lon"][()]))
+                up = np.stack([np.cos(la) * np.cos(dl), np.cos(la) * np.sin(dl), np.sin(la)])
+                to_sat = np.array([[(h + a) / a], [0], [0]]) - up
+                view = np.degrees(np.arccos((up * to_sat).sum(0) / np.linalg.norm(to_sat, axis=0)))
             q = f["DQF"][()][row, col]
             v = np.stack([f[f"BRF{b}"][()][row, col] for b in BANDS])
             when = dt.datetime(2000, 1, 1, 12) + dt.timedelta(seconds=float(f["t"][()]))
         stamp = name.split("_s")[1][:11]
-        with h5py.File(next(cache.glob(f"*AODC*_s{stamp}*.nc"))) as g:
+        with h5py.File(next(cache.glob(f"*AODC*_G{satellite[4:]}_s{stamp}*.nc"))) as g:
             raw = g["AOD"][()][row, col]
             aod = np.where(raw == 65535, np.inf, raw * g["AOD"].attrs["scale_factor"][0]
                            + g["AOD"].attrs["add_offset"][0])
         gap = np.abs((when - dt.datetime.combine(day, dt.time())).total_seconds() / 60 - noon)
-        ok = ((q & 31) == 16) & (aod <= float(tags["MAX_AOD"])) & ((v > 0) & (v < 65535)).all(0)
-        gap = np.where(ok & (gap <= float(tags["WINDOW_MINUTES"])), gap, np.inf)
+        ok = (inside & ((q & 31) == 16) & (aod <= float(tags["MAX_AOD"]))
+              & ((v > 0) & (v < 65535)).all(0) & (gap <= limit))
+        gap = np.where(ok, gap, 3e6)
         closer = gap < best
         second = np.where(closer, best, np.minimum(second, gap))
         want[:, closer] = v[:, closer] / 1e4
         best = np.minimum(best, gap)
-    # skip near-ties in time or position, where either choice is right
-    limit = float(tags["WINDOW_MINUTES"])
-    best, second = (np.where(np.isinf(v), 1e6 * (i + 1), v) for i, v in enumerate((best, second)))
-    sure = ~edge & ~(second - best < 2) & ~(np.abs(best - limit) < 2)
-    got = data[:5, r, c]
-    match = (np.isclose(got, want, atol=1e-4) | (np.isnan(got) & np.isnan(want))).all(0)
+    # near-ties in time or position, where either choice is right
+    return want, view, ~(edge & inside) & (second - best >= 2) & (np.abs(best - limit) >= 2)
+
+
+def check_day(args):
+    """Rebuild one merged day at sample points without using goes_brf.py."""
+    path, cache, r, c = args
+    data, tags, t, _ = load(path)
+    lon, lat = t.c + t.a * (c + .5), t.f + t.e * (r + .5)
+    day = dt.date.fromisoformat(tags["DAY"])
+    want, view = np.full((len(BANDS), len(r)), np.nan), np.full(len(r), np.inf)
+    sure = np.ones(len(r), bool)
+    for key in sorted(k for k in tags if k.startswith("SOURCE_FILES_")):
+        got, angle, clear_cut = rebuild(tags[key].split(","), key[13:].lower(), cache, tags, day, lon, lat)
+        sure &= clear_cut & ~(np.abs(angle - view) < .05)
+        better = ~np.isnan(got[0]) & (angle < view)
+        want[:, better], view[better] = got[:, better], angle[better]
+    have = data[:5, r, c]
+    match = (np.isclose(have, want, atol=1e-4) | (np.isnan(have) & np.isnan(want))).all(0)
     return day, match[sure].mean(), sure.sum(), (~np.isnan(want[0]) & sure).sum()
 
 
@@ -121,7 +144,9 @@ def main():
     days = np.stack([load(f)[0][:5][:, pick[:, 0], pick[:, 1]] for f in daily])
     comp = brf[:, pick[:, 0], pick[:, 1]]
     report("composite is one real daily spectrum", bool((days == comp).all(1).any(0).all()))
-    n_clear = (~np.isnan(days[:, 0])).sum(0)
+    # aux counts the chosen satellite's clear days, so count only days that used that satellite
+    sat_days = np.stack([load(f)[0][9][pick[:, 0], pick[:, 1]] for f in daily])
+    n_clear = (sat_days == aux["satellite"][pick[:, 0], pick[:, 1]]).sum(0)
     report("clear-day count agrees", np.array_equal(n_clear, aux["clear_days"][pick[:, 0], pick[:, 1]]))
 
     ok = ~np.isnan(brf[0])
@@ -142,13 +167,21 @@ def main():
         d = load(f)[0]
         nir, mins = d[2], d[8]
         step, dt_ = np.diff(nir, axis=1), np.abs(np.diff(mins, axis=1))
-        near = (np.abs(mins[:, 1:]) < 9) & (np.abs(mins[:, :-1]) < 9)
+        near = (np.abs(mins[:, 1:]) < 9) & (np.abs(mins[:, :-1]) < 9) & (np.diff(d[9], axis=1) == 0)
         change, same = near & (dt_ > 10), near & (dt_ > 0) & (dt_ < 1)
         jump, usual = np.abs(step[change]).mean(), np.abs(step[same]).mean()
         report(f"no seams between scans, {f.stem[-8:]}",
                change.sum() > 500 and abs(step[change].mean()) < 0.002,
                f"mean near-infrared step {step[change].mean():+.4f} at {change.sum()} changes; "
                f"mean size {jump:.4f}, against {usual:.4f} within a scan")
+
+    # Where the satellite changes: a real difference in view direction, so reported, not judged
+    change = np.diff(aux["satellite"], axis=1) < 0  # GOES-West to GOES-East, going east
+    if change.any():
+        print("      share of filled pixels:", {f"goes{int(k)}": round(float((aux["satellite"][ok] == k).mean()), 3)
+                                                for k in np.unique(aux["satellite"][ok])})
+        print(f"      mean step from west to east satellite at {change.sum()} changes:",
+              {b: round(float(np.nanmean(np.diff(x, axis=1)[change])), 4) for b, x in zip(BANDS, brf)})
 
     if a.lai:
         lai, _, lt, _ = load(a.lai)
@@ -194,7 +227,7 @@ def main():
         ax.set_title(title)
     for ax in axes.flat:
         ax.set_aspect(1 / np.cos(np.radians((ext[2] + ext[3]) / 2)))
-    fig.suptitle(f"{tags['SATELLITE'].upper()} noon composite, {tags['PERIOD_START']} to "
+    fig.suptitle(f"{tags['SATELLITES'].upper()} noon composite, {tags['PERIOD_START']} to "
                  f"{tags['PERIOD_END']} (grey: water or no clear observation)")
     png = Path(stem + "_check.png")
     fig.savefig(png, dpi=120)
