@@ -1,0 +1,8 @@
+# downloaded scans and generated composites
+/data/
+/output/
+*.nc
+*.tif
+
+__pycache__/
+.pytest_cache/
